@@ -24,7 +24,7 @@ import (
 const epsilon = 1e-9
 
 var (
-	targetFolder             = "imagesQuickDebug"
+	targetFolder             = "imageTestPattern"
 	supportedImgType         = [2]string{"jpeg", "png"}
 	channelBitDepth          = 4             // bit depth for each channel (default 4 for histogram generation. Lower values for quick debugging)
 	channelBitDepthThreshold = [2]int{1, 10} //max 10 to prevent overflow of uint32 in histogram key
@@ -47,7 +47,9 @@ var (
 	roiContourThickness = 2
 	smoothedFolder      = "output/debug/smoothed"
 	smoothedSaveSuffix  = "smoothed.jpg"
-	stageOptions        = map[string]int{"smoothed": 1, "heatmap": 2, "roi": 3, "hist": 4, "l1": 5}
+	bandPassFolder      = "output/debug/bandPass"
+	bandPassSmoothTime  = map[string]int{"high": 0, "medium": 10, "low": 50}
+	stageOptions        = map[string]int{"bandPass": 1, "smoothed": 2, "heatmap": 3, "roi": 4, "hist": 5, "l1": 6}
 )
 
 type ImageHist struct {
@@ -227,20 +229,30 @@ func gaussianSmoothing(img image.Image) (image.Image, error) {
 	for i := bounds.Min.X; i < bounds.Max.X; i++ {
 		for j := bounds.Min.Y; j < bounds.Max.Y; j++ {
 			// Total counting index: (i-kernelWingSize : i+ kernelWingSize, j-kernelWingSize : j+ kernelWingSize)
-			sumWholeKernel := 0
+			sumWholeKernel := 0.0
 			for kx := 0; kx < kernelSize; kx++ {
 				for ky := 0; ky < kernelSize; ky++ {
 					x := i + kx - kernelWingSize
 					y := j + ky - kernelWingSize
-					if x < bounds.Min.X || x >= bounds.Max.X || y < bounds.Min.Y || y >= bounds.Max.Y {
-						continue
+					// snape x, y back to the border
+					if x < bounds.Min.X {
+						x = bounds.Min.X
+					}
+					if x >= bounds.Max.X {
+						x = bounds.Max.X - 1
+					}
+					if y < bounds.Min.Y {
+						y = bounds.Min.Y
+					}
+					if y >= bounds.Max.Y {
+						y = bounds.Max.Y - 1
 					}
 					r, g, b, _ := img.At(x, y).RGBA()
-					gray := int(((r + g + b) / 3) >> (imageDefaultBitDepth - imageProcessBitDepth)) // 0~255
-					sumWholeKernel += kernel[kx][ky] * gray
+					gray := float64(((r + g + b) / 3) >> (imageDefaultBitDepth - imageProcessBitDepth)) // 0~255
+					sumWholeKernel += float64(kernel[kx][ky]) * float64(gray)
 				}
 			}
-			convResult.SetGray(i, j, color.Gray{Y: uint8(sumWholeKernel / 16)})
+			convResult.SetGray(i, j, color.Gray{Y: uint8(sumWholeKernel / float64(16))})
 		}
 	}
 	return convResult, nil
@@ -291,6 +303,72 @@ func heatMapGeneration(img image.Image) (image.Image, error) {
 		}
 	}
 	return convResult, nil
+}
+
+func diffImage(img1 image.Image, img2 image.Image) (image.Image, error) {
+	bounds1 := img1.Bounds()
+	bounds2 := img2.Bounds()
+	if bounds1 != bounds2 {
+		return nil, fmt.Errorf("image bounds mismatch")
+	}
+	bounds := bounds1
+	diffResult := image.NewGray(bounds)
+	for i := bounds.Min.X; i < bounds.Max.X; i++ {
+		for j := bounds.Min.Y; j < bounds.Max.Y; j++ {
+			r1, g1, b1, _ := img1.At(i, j).RGBA()
+			gray1 := int(((r1 + g1 + b1) / 3) >> (imageDefaultBitDepth - imageProcessBitDepth)) // 0~255
+			r2, g2, b2, _ := img2.At(i, j).RGBA()
+			gray2 := int(((r2 + g2 + b2) / 3) >> (imageDefaultBitDepth - imageProcessBitDepth)) // 0~255
+			diffResult.SetGray(i, j, color.Gray{Y: uint8(math.Abs(float64(gray1 - gray2)))})
+		}
+	}
+	return diffResult, nil
+}
+
+func getGrayImg(img image.Image) (image.Image, error) {
+	bounds := img.Bounds()
+	grayImg := image.NewGray(bounds)
+	for i := bounds.Min.X; i < bounds.Max.X; i++ {
+		for j := bounds.Min.Y; j < bounds.Max.Y; j++ {
+			r, g, b, _ := img.At(i, j).RGBA()
+			gray := int(((r + g + b) / 3) >> (imageDefaultBitDepth - imageProcessBitDepth)) // 0~255
+			grayImg.SetGray(i, j, color.Gray{Y: uint8(gray)})
+		}
+	}
+	return grayImg, nil
+}
+
+func bandPassFilter(img image.Image) (map[string]image.Image, image.Image, image.Image, error) {
+	grayImg, errGray := getGrayImg(img)
+	if errGray != nil {
+		return nil, nil, nil, fmt.Errorf("error getting gray image: %v\n", errGray)
+	}
+	bandPassImgs := map[string]image.Image{}
+	bandPassImgs["high"] = grayImg
+	var imgToBeSmoothed image.Image = grayImg
+	var errSmoothed error = nil
+	for i := 0; i < bandPassSmoothTime["low"]; i++ {
+		imgToBeSmoothed, errSmoothed = gaussianSmoothing(imgToBeSmoothed)
+		if errSmoothed != nil {
+			return nil, nil, nil, fmt.Errorf("error smoothing image in %d-th smoothing: %v\n", i, errSmoothed)
+		}
+		if i+1 == bandPassSmoothTime["medium"] {
+			bandPassImgs["medium"] = imgToBeSmoothed
+		}
+		if i+1 == bandPassSmoothTime["low"] {
+			bandPassImgs["low"] = imgToBeSmoothed
+		}
+	}
+
+	diffCross1, err := diffImage(bandPassImgs["high"], bandPassImgs["medium"])
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("error calculating difference between band pass images: %v\n", err)
+	}
+	diffCross2, err := diffImage(bandPassImgs["medium"], bandPassImgs["low"])
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("error calculating difference between band pass images: %v\n", err)
+	}
+	return bandPassImgs, diffCross1, diffCross2, nil
 }
 
 func roiDetect(imgHeatMap image.Image) ([]int, error) {
@@ -364,6 +442,36 @@ func drawAndSaveRoi(imgOriginal image.Image, imgHeatMap image.Image, roi []int, 
 	return nil
 }
 
+func saveGrayMap(img image.Image, name string, categoryFolder string, categorySuffix string) error {
+	if err := os.MkdirAll(categoryFolder, 0o755); err != nil {
+		return err
+	}
+	saveName := filepath.Join(categoryFolder, fmt.Sprintf("%s_%s", name, categorySuffix))
+	file, err := os.Create(saveName)
+	if err != nil {
+		return fmt.Errorf("error creating %s file: %v\n", categorySuffix, err)
+	}
+	defer file.Close()
+	err = jpeg.Encode(file, img, nil)
+	if err != nil {
+		return fmt.Errorf("error encoding %s: %v\n", categorySuffix, err)
+	}
+	fmt.Printf("%s saved to %s\n", categorySuffix, saveName)
+	return nil
+}
+
+func saveBandPassImg(bandPassImgs map[string]image.Image, diffCross1 image.Image, diffCross2 image.Image, name string) error {
+	if err := os.MkdirAll(filepath.Join(bandPassFolder, name), 0o755); err != nil {
+		return err
+	}
+	saveGrayMap(bandPassImgs["high"], name, filepath.Join(bandPassFolder, name), "high.jpg")
+	saveGrayMap(bandPassImgs["medium"], name, filepath.Join(bandPassFolder, name), "medium.jpg")
+	saveGrayMap(bandPassImgs["low"], name, filepath.Join(bandPassFolder, name), "low.jpg")
+	saveGrayMap(diffCross1, name, filepath.Join(bandPassFolder, name), "high_medium_diff.jpg")
+	saveGrayMap(diffCross2, name, filepath.Join(bandPassFolder, name), "medium_low_diff.jpg")
+	return nil
+}
+
 func imageProcess(targetDir string, stopStageIdx int) ([]ImageHist, int, error) {
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
@@ -385,6 +493,18 @@ func imageProcess(targetDir string, stopStageIdx int) ([]ImageHist, int, error) 
 			fmt.Printf("file %s is not a valid image.\n", nameWithExT)
 			continue
 		}
+
+		bandPassImgs, diffCross1, diffCross2, err := bandPassFilter(img)
+		if err != nil {
+			fmt.Printf("error applying band pass filter: %v\n", err)
+			continue
+		}
+		saveBandPassImg(bandPassImgs, diffCross1, diffCross2, name)
+		stageIdx = stageOptions["bandPass"]
+		if stageIdx >= stopStageIdx {
+			continue
+		}
+
 		imgSmoothed, err := gaussianSmoothing(img)
 		if err != nil {
 			fmt.Printf("error smoothing image: %v\n", err)
@@ -567,26 +687,8 @@ func saveL1Records(l1records map[string]float64) error {
 	return nil
 }
 
-func saveGrayMap(img image.Image, name string, categoryFolder string, categorySuffix string) error {
-	if err := os.MkdirAll(categoryFolder, 0o755); err != nil {
-		return err
-	}
-	saveName := filepath.Join(categoryFolder, fmt.Sprintf("%s_%s", name, categorySuffix))
-	file, err := os.Create(saveName)
-	if err != nil {
-		return fmt.Errorf("error creating %s file: %v\n", categorySuffix, err)
-	}
-	defer file.Close()
-	err = jpeg.Encode(file, img, nil)
-	if err != nil {
-		return fmt.Errorf("error encoding %s: %v\n", categorySuffix, err)
-	}
-	fmt.Printf("%s saved to %s\n", categorySuffix, saveName)
-	return nil
-}
-
 func main() {
-	stopStageString := flag.String("stopStage", "heatmap", "stop at stage: smoothed|heatmap|roi|hist|l1")
+	stopStageString := flag.String("stopStage", "bandPass", "stop at stage: bandPass|smoothed|heatmap|roi|hist|l1")
 	flag.Parse()
 	stopStageIdx := stageOptions[*stopStageString]
 

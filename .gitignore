@@ -1,6 +1,7 @@
 #test images
 images/
 imagesQuickDebug/
+imageTestPattern/
 VM.exe
 output/
 __debug_bin.exe
